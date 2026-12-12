@@ -15,7 +15,7 @@ const (
 )
 
 type worker interface {
-	call(context.Context, request) (reply, error)
+	call(context.Context, request, emitChunk) (reply, error)
 	close()
 }
 type factory func(context.Context, string) (worker, error)
@@ -74,6 +74,11 @@ func (p *pool) acquire(ctx context.Context, id string) (*slot, error) {
 }
 
 func (p *pool) run(ctx context.Context, id string, req request) (reply, error) {
+	return p.execute(ctx, id, req, nil)
+}
+
+func (p *pool) execute(ctx context.Context, id string, req request, emit emitChunk) (reply, error) {
+	req.Stream = emit != nil
 	s, err := p.acquire(ctx, id)
 	if err != nil {
 		return reply{}, err
@@ -85,7 +90,7 @@ func (p *pool) run(ctx context.Context, id string, req request) (reply, error) {
 	}
 	var out reply
 	if err == nil {
-		out, err = w.call(ctx, req)
+		out, err = w.call(ctx, req, emit)
 	}
 
 	p.mu.Lock()
@@ -93,7 +98,7 @@ func (p *pool) run(ctx context.Context, id string, req request) (reply, error) {
 		s.loads++
 	}
 	// A failed transport can leave half a frame on the wire. Never reuse it.
-	if (err != nil || s.retire) && w != nil {
+	if (err != nil || ctx.Err() != nil || s.retire) && w != nil {
 		w.close()
 		w = nil
 	}

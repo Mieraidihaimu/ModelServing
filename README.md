@@ -57,7 +57,35 @@ curl -fsS "$api/chat/completions" --json '{
 
 - **Speech** accepts English text up to 4,096 characters. Use a Kokoro voice ID and speed from 0.5 to 2. The default voice and `alloy` select `af_heart`. The `tts-1` alias shares the Kokoro worker. Output is WAV by default or raw `pcm`, both signed 16-bit mono at 24 kHz. Select WAV explicitly in SDKs that default to MP3.
 - **Transcription** accepts one multipart audio upload up to 25 MiB and 30 minutes. Use WAV, M4A, MP3, MP4, AAC, FLAC, AIFF or CAF audio readable by AVFoundation. Choose `json` (default) or `text` for `response_format`. The `whisper-1` ID selects local multilingual Whisper Base.
-- **Chat** uses Apple's on-device Foundation Models backend. Each request creates a fresh session from the supplied history. Provide plain-text user and assistant messages ending in a user prompt, optionally preceded by one system or developer message. Supports temperature and either token limit field. The model's own context window applies. Streaming, tool calls and token accounting are outside this subset.
+- **Chat** uses Apple's on-device Foundation Models backend. Each request creates a fresh session from the supplied history. Provide plain-text user and assistant messages ending in a user prompt, optionally preceded by one system or developer message. Supports temperature and either token limit field. The model's own context window applies. Tool calls and token accounting are outside this subset.
+
+## Stream output
+
+Use `stream: true` for chat or speech and a multipart `stream=true` field for transcription. The original buffered responses remain the default. Use `curl -N` to see chunks as they arrive.
+
+```sh
+api=http://127.0.0.1:11435/v1
+
+curl -NfsS "$api/chat/completions" --json '{
+  "model":"apple-foundation", "stream":true,
+  "messages":[{"role":"user","content":"Write a short story about a red apple."}]
+}'
+
+curl -NfsS "$api/audio/speech" --json '{
+  "model":"kokoro", "stream":true, "response_format":"pcm",
+  "input":"The first sentence plays as soon as it is ready. This one follows."
+}' -o /tmp/modelserving-example.pcm
+
+curl -NfsS "$api/audio/transcriptions" -F model=whisper-1 -F stream=true \
+  -F file=@/tmp/modelserving-example.wav -F language=en
+```
+
+- **Chat** returns server-sent events (SSE). Append `choices[0].delta.content` from each `chat.completion.chunk`. The first delta includes the assistant role. A successful stream ends with `finish_reason: "stop"` and `data: [DONE]`.
+- **Speech** returns headerless PCM by default when streaming. Feed the bytes to a 24 kHz mono signed 16-bit little-endian player. Kokoro synthesizes one phrase at a time, so playback can start before the whole input is ready. Phrase boundaries may affect prosody. WAV needs a final byte count and is only available with buffered requests.
+- **Speech over SSE** is available with `"stream_format":"sse"`. Decode the base64 `audio` field of each `speech.audio.delta` as PCM and expect `speech.audio.done` at the end. Setting `stream_format` to `sse` or `audio` (raw PCM) enables streaming on its own.
+- **Transcription** receives the complete upload first. Whisper emits `transcript.text.delta` SSE events with a `delta` string as it commits segments. A short recording may produce a single delta. The final `transcript.text.done` contains the full `text`. Use the default JSON format when streaming.
+
+Before the first chunk, errors use the regular JSON body and HTTP status. After streaming starts, an SSE error contains an `error` object and ends the stream without a success marker. Treat a missing terminal event or an interrupted raw PCM transfer as incomplete. Closing the connection cancels ongoing inference.
 
 ## Use from a Swift app
 
@@ -75,6 +103,23 @@ let answer = try await client.chat([
 ])
 ```
 
+Each streaming method awaits your callback before reading the next event. Cancel the calling task or throw from the callback to stop early.
+
+```swift
+try await client.streamChat([.init("user", "Tell me a story.")]) { delta in
+    print(delta, terminator: "")
+}
+
+try await client.streamSpeech("First sentence. Second sentence.") { pcm in
+    // Queue these samples for playback in your audio engine.
+    print("Received \(pcm.count / 2) samples")
+}
+
+try await client.streamTranscription(wav, language: "en") { delta in
+    print(delta, terminator: "")
+}
+```
+
 PageHum can use the returned WAV for playback. Word timings are not included. Audio Capture and Margin Voice can send encoded recordings, including 16 kHz mono WAV. PushItToTheLimit can send a system message followed by its session description. These are migration points. Existing app targets continue to load their own models until their local inference calls are replaced.
 
 ## Worker lifecycle
@@ -82,8 +127,8 @@ PageHum can use the returned WAV for playback. Word timings are not included. Au
 - The first request reserves a slot before initializing the model. Other requests for that model wait. Different models can run concurrently. Up to 16 requests can be active or waiting. The default request deadline is five minutes.
 - The default limit is three resident workers. When a new model needs a slot, the least recently used idle worker exits. Idle workers expire after ten minutes by default, checked at most a minute apart.
 - A macOS memory-pressure warning reduces capacity to one. Critical pressure rejects inference with HTTP 503, releases idle workers and retires busy workers after their current requests. Normal pressure restores the configured limit. Worker exit releases process-owned MLX and Core ML resources. macOS controls residency of Apple's system model.
-- Workers exchange newline-delimited JSON over private pipes. A canceled or timed-out call discards the affected worker. The next request can load a clean instance. Missing assets produce a model-specific 503. A broken worker transport produces 502.
+- Workers exchange newline-delimited JSON over private pipes. Streaming holds the same worker reservation through zero or more text or binary `chunk` frames and one terminal `done` or `error` reply. The router flushes each chunk before reading the next one. A canceled or timed-out call discards the affected worker. The next request can load a clean instance. Missing assets produce a model-specific 503. A broken worker transport produces 502.
 
 ## Verify
 
-`make test` runs the Go race detector with isolated test workers, including pressure transitions, simultaneous loads, cancellation, validation and cleanup. `make smoke` builds both executables and runs real chat, synthesis and transcription through curl and the Swift client on a temporary authenticated server. It checks that all three models load once. Set `SMOKE_PORT` to change the test port from 21435.
+`make test` runs the Go race detector with isolated test workers, including incremental delivery, interrupted streams, pressure transitions, simultaneous loads, cancellation, validation and cleanup. `make smoke` builds both executables and runs buffered and streaming chat, synthesis and transcription through curl and the Swift client on a temporary authenticated server. It checks that all three models load once. Set `SMOKE_PORT` to change the test port from 21435.

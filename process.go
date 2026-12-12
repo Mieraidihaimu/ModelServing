@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ type message struct {
 }
 
 type request struct {
+	Stream      bool      `json:"stream,omitempty"`
 	Input       string    `json:"input,omitempty"`
 	Voice       string    `json:"voice,omitempty"`
 	Speed       *float64  `json:"speed,omitempty"`
@@ -24,8 +26,19 @@ type request struct {
 	MaxTokens   *int      `json:"max_tokens,omitempty"`
 }
 
+// A streaming call emits zero or more chunks, then one done or error
+// reply. The synchronous callback applies backpressure to the pipe.
+type chunk struct {
+	Text  string
+	Bytes []byte
+}
+
+type emitChunk func(chunk) error
+
 type reply struct {
 	Ready  bool
+	Chunk  *chunk
+	Done   bool
 	Text   string
 	Audio  []byte
 	Error  string
@@ -63,7 +76,7 @@ func startWorker(binary string, assets map[string]string) factory {
 		}
 		writer.Close()
 		w := &process{cmd, input, reader, json.NewDecoder(reader)}
-		ready, err := w.exchange(ctx, nil)
+		ready, err := w.exchange(ctx, nil, nil)
 		if err != nil || !ready.Ready {
 			w.close()
 			if err != nil {
@@ -75,26 +88,49 @@ func startWorker(binary string, assets map[string]string) factory {
 	}
 }
 
-func (w *process) exchange(ctx context.Context, req *request) (reply, error) {
+func (w *process) exchange(ctx context.Context, req *request, emit emitChunk) (result reply, err error) {
 	cancel := context.AfterFunc(ctx, func() { w.cmd.Process.Kill() })
+	defer func() {
+		// Disarm the kill callback before allowing worker reuse.
+		if !cancel() || ctx.Err() != nil {
+			result, err = reply{}, ctx.Err()
+		}
+	}()
 
 	if req != nil {
 		if err := json.NewEncoder(w.input).Encode(req); err != nil {
-			cancel()
 			return reply{}, err
 		}
 	}
-	var out reply
-	err := w.decoder.Decode(&out)
-	// Disarm the kill callback before returning a reusable worker to the pool.
-	if !cancel() || ctx.Err() != nil {
-		return reply{}, ctx.Err()
-	}
-	return out, err
+	return readReply(ctx, w.decoder, emit)
 }
 
-func (w *process) call(ctx context.Context, req request) (reply, error) {
-	return w.exchange(ctx, &req)
+func readReply(ctx context.Context, decoder *json.Decoder, emit emitChunk) (reply, error) {
+	for {
+		var out reply
+		if err := decoder.Decode(&out); err != nil {
+			return reply{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return reply{}, err
+		}
+		if out.Chunk == nil {
+			if out.Error == "" && out.Done != (emit != nil) {
+				return reply{}, errors.New("unexpected worker completion")
+			}
+			return out, nil
+		}
+		if emit == nil || out.Done || out.Error != "" || out.Ready {
+			return reply{}, errors.New("unexpected worker chunk")
+		}
+		if err := emit(*out.Chunk); err != nil {
+			return reply{}, err
+		}
+	}
+}
+
+func (w *process) call(ctx context.Context, req request, emit emitChunk) (reply, error) {
+	return w.exchange(ctx, &req, emit)
 }
 
 func (w *process) close() {

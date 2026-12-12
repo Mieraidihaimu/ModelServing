@@ -34,7 +34,9 @@ func TestRejectionsAreCold(t *testing.T) {
 		code       int
 	}{
 		{"chat/completions", `{"model":"apple-foundation","messages":[]}`, 400},
-		{"chat/completions", `{"model":"apple-foundation","messages":[{"role":"user","content":"test"}],"stream":true}`, 400},
+		{"chat/completions", `{"model":"apple-foundation","messages":[{"role":"user","content":"test"}],"stream":true,"n":2}`, 400},
+		{"audio/speech", `{"model":"kokoro","input":"ok","stream":true,"response_format":"wav"}`, 400},
+		{"audio/speech", `{"model":"kokoro","input":"ok","stream_format":"unknown"}`, 400},
 		{"audio/speech", `{"model":"kokoro","input":"ok","speed":0}`, 400},
 		{"audio/speech", `{"model":"unknown","input":"ok"}`, 404},
 		{"audio/speech", strings.Repeat("x", 129<<10), 413},

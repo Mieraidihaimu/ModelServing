@@ -15,7 +15,7 @@ type fakeWorker struct {
 	closed atomic.Bool
 }
 
-func (w *fakeWorker) call(_ context.Context, req request) (reply, error) {
+func (w *fakeWorker) call(_ context.Context, req request, _ emitChunk) (reply, error) {
 	if w.closed.Load() {
 		return reply{}, io.EOF
 	}

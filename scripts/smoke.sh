@@ -7,7 +7,7 @@ tmp="$(mktemp -d)"
 port="${SMOKE_PORT:-21435}"
 base="http://127.0.0.1:$port"
 export MODELSERVING_API_KEY="$(uuidgen)"
-.build/bin/modelserving -port "$port" -idle 30s &
+"${SMOKE_BIN_DIR:-.build/bin}/modelserving" -port "$port" -idle 30s &
 pid=$!
 cleanup() {
     kill "$pid" 2>/dev/null || true
@@ -28,6 +28,7 @@ api "$base/v1/models" | grep 'apple-foundation'
 api "$base/v1/chat/completions" --json '{"model":"apple-foundation","temperature":0,"messages":[{"role":"system","content":"Answer in one word."},{"role":"user","content":"What is the capital of France?"}]}' | grep -i Paris
 api "$base/v1/audio/speech" --json '{"model":"kokoro","voice":"af_heart","input":"The quick brown fox jumps over the lazy dog."}' > "$tmp/speech.wav"
 afinfo "$tmp/speech.wav" | grep 24000
+api "$base/v1/audio/speech" --json '{"model":"kokoro","input":"One. Two.","stream":true,"response_format":"pcm"}' | wc -c | awk '$1 > 0 && $1 % 2 == 0 {ok=1} END {exit !ok}'
 for ((i=0;i<2;i++)); do
     api "$base/v1/audio/transcriptions" -F model=whisper-1 -F language=en -F "file=@$tmp/speech.wav" | grep -i fox
 done

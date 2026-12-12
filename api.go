@@ -41,24 +41,29 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+func errorResponse(err error) (int, any) {
+	var e *apiError
+	if !errors.As(err, &e) {
+		e = &apiError{502, "Model worker failed. Check the installation and local model files."}
+		if errors.Is(err, context.DeadlineExceeded) {
+			e = &apiError{504, "Inference timed out."}
+		}
+	}
+	kind := "invalid_request_error"
+	if e.status >= 500 {
+		kind = "server_error"
+	}
+	if e.status == 401 {
+		kind = "authentication_error"
+	}
+	return e.status, map[string]any{"error": map[string]any{"message": e.msg, "type": kind, "code": e.status}}
+}
+
 func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if err := a.route(w, r); err != nil {
-		var e *apiError
-		if !errors.As(err, &e) {
-			e = &apiError{502, "Model worker failed. Check the installation and local model files."}
-			if errors.Is(err, context.DeadlineExceeded) {
-				e = &apiError{504, "Inference timed out."}
-			}
-		}
-		kind := "invalid_request_error"
-		if e.status >= 500 {
-			kind = "server_error"
-		}
-		if e.status == 401 {
-			kind = "authentication_error"
-		}
-		writeJSON(w, e.status, map[string]any{"error": map[string]any{"message": e.msg, "type": kind, "code": e.status}})
+		status, body := errorResponse(err)
+		writeJSON(w, status, body)
 	}
 }
 
@@ -134,8 +139,8 @@ func (a *api) chat(ctx context.Context, w http.ResponseWriter, data []byte) erro
 	if q.Model != "apple-foundation" {
 		return problem(404, "Expected model apple-foundation.")
 	}
-	if q.Stream || len(q.Tools) > 0 || (q.N != nil && *q.N != 1) {
-		return problem(400, "Only single non-streaming text completions are supported.")
+	if len(q.Tools) > 0 || (q.N != nil && *q.N != 1) {
+		return problem(400, "Only single text completions are supported.")
 	}
 	if q.MaxCompletion != nil {
 		q.MaxTokens = q.MaxCompletion
@@ -148,14 +153,19 @@ func (a *api) chat(ctx context.Context, w http.ResponseWriter, data []byte) erro
 			return problem(400, "Use nonempty user/assistant text and at most one leading system or developer message.")
 		}
 	}
-	out, err := a.pool.run(ctx, q.Model, request{Messages: q.Messages, MaxTokens: q.MaxTokens, Temperature: q.Temperature})
+	req := request{Messages: q.Messages, MaxTokens: q.MaxTokens, Temperature: q.Temperature}
+	var id [12]byte
+	rand.Read(id[:])
+	completionID := fmt.Sprintf("chatcmpl-%x", id)
+	if q.Stream {
+		return a.streamChat(ctx, w, req, completionID)
+	}
+	out, err := a.pool.run(ctx, q.Model, req)
 	if err != nil {
 		return err
 	}
-	var id [12]byte
-	rand.Read(id[:])
 	writeJSON(w, 200, map[string]any{
-		"object": "chat.completion", "model": q.Model, "id": fmt.Sprintf("chatcmpl-%x", id), "created": time.Now().Unix(),
+		"object": "chat.completion", "model": q.Model, "id": completionID, "created": time.Now().Unix(),
 		"choices": []any{map[string]any{"index": 0, "message": message{"assistant", out.Text}, "finish_reason": "stop"}},
 	})
 	return nil
@@ -165,6 +175,8 @@ func (a *api) speech(ctx context.Context, w http.ResponseWriter, data []byte) er
 	var q struct {
 		Model, Voice, Input string
 		Speed               *float64
+		Stream              bool
+		StreamFormat        string `json:"stream_format"`
 		Format              string `json:"response_format"`
 	}
 	if json.Unmarshal(data, &q) != nil || strings.TrimSpace(q.Input) == "" || utf8.RuneCountInString(q.Input) > 4096 {
@@ -182,7 +194,14 @@ func (a *api) speech(ctx context.Context, w http.ResponseWriter, data []byte) er
 	if q.Format != "" && q.Format != "wav" && q.Format != "pcm" {
 		return problem(400, "Choose wav or pcm.")
 	}
-	out, err := a.pool.run(ctx, "kokoro", request{Input: strings.TrimSpace(q.Input), Voice: q.Voice, Speed: q.Speed})
+	req := request{Input: strings.TrimSpace(q.Input), Voice: q.Voice, Speed: q.Speed}
+	if q.Stream || q.StreamFormat != "" {
+		if q.Format == "wav" || (q.StreamFormat != "" && q.StreamFormat != "audio" && q.StreamFormat != "sse") {
+			return problem(400, "Streaming requires pcm and stream_format audio or sse.")
+		}
+		return a.streamSpeech(ctx, w, req, q.StreamFormat == "sse")
+	}
+	out, err := a.pool.run(ctx, "kokoro", req)
 	if err != nil {
 		return err
 	}
@@ -226,6 +245,10 @@ func (a *api) transcribe(ctx context.Context, w http.ResponseWriter, r *http.Req
 		return problem(404, "Expected model whisper-1.")
 	}
 	format := r.PostForm.Get("response_format")
+	stream := r.PostForm.Get("stream")
+	if stream != "" && stream != "false" && stream != "true" || stream == "true" && format == "text" {
+		return problem(400, "Use stream=true or false. Streaming requires JSON events.")
+	}
 	if format != "" && format != "json" && format != "text" {
 		return problem(400, "Choose json or text.")
 	}
@@ -258,7 +281,11 @@ func (a *api) transcribe(ctx context.Context, w http.ResponseWriter, r *http.Req
 	if closeErr != nil {
 		return closeErr
 	}
-	out, err := a.pool.run(ctx, "whisper-1", request{File: file.Name(), Language: r.PostForm.Get("language")})
+	req := request{File: file.Name(), Language: r.PostForm.Get("language")}
+	if stream == "true" {
+		return a.streamTranscription(ctx, w, req)
+	}
+	out, err := a.pool.run(ctx, "whisper-1", req)
 	if err != nil {
 		return err
 	}
