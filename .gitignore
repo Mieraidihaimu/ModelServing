@@ -1,0 +1,6 @@
+.build/
+.swiftcache/
+.swiftpm/
+*.log
+.DS_Store
+modelserving
