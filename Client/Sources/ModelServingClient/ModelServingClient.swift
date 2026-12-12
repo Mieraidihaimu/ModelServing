@@ -1,6 +1,6 @@
 import Foundation
 
-/// A stateless client for native macOS apps. Share one instance across tasks.
+/// Uses the local daemon on macOS and embedded inference on iPhone.
 public struct ModelServingClient: Sendable {
     public struct Message: Codable, Sendable {
         public let role: String
@@ -17,6 +17,14 @@ public struct ModelServingClient: Sendable {
         public var errorDescription: String? { message }
     }
 
+    #if os(iOS)
+    let store: ModelStore
+
+    /// Supply an App Group subdirectory to share installed weights across your own apps.
+    public init(modelsDirectory: URL = URL.applicationSupportDirectory.appending(path: "ModelServing")) {
+        store = ModelStore(root: modelsDirectory)
+    }
+    #else
     private let base: URL
     private let token: String?
     private let session: URLSession
@@ -206,4 +214,5 @@ public struct ModelServingClient: Sendable {
             try await onDelta(text)
         }
     }
+    #endif
 }

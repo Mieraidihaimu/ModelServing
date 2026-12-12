@@ -4,3 +4,7 @@
 *.log
 .DS_Store
 modelserving
+
+Tests/ModelServingTests/Fixtures/whisper-1/
+Tests/ModelServingTests/Fixtures/sample.m4a
+xcuserdata/

@@ -3,8 +3,8 @@ SHELL := /bin/bash
 build: worker package
 
 worker:
-	cd Worker && xcodebuild -scheme InferenceWorker -configuration Release \
-		-destination 'platform=macOS,arch=arm64' -derivedDataPath "$$PWD/../.build" \
+	xcodebuild -scheme InferenceWorker -configuration Release \
+		-destination 'platform=macOS,arch=arm64' -derivedDataPath "$$PWD/.build" \
 		-onlyUsePackageVersionsFromResolvedFile CODE_SIGNING_ALLOWED=NO build
 
 package: | worker
