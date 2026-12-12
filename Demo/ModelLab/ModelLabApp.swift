@@ -10,7 +10,17 @@ struct ModelLabApp: App {
     }
 }
 
-private extension LocalModel {
+private enum DemoTask: CaseIterable {
+    case transcription, speech, chat
+
+    var model: LocalModel {
+        switch self {
+        case .transcription: .transcription
+        case .speech: .speech
+        case .chat: .chat
+        }
+    }
+
     var title: String {
         switch self {
         case .transcription: "Transcribe"
@@ -31,7 +41,7 @@ private extension LocalModel {
 private struct ModelLab: View {
     private let client = ModelServingClient()
     @Environment(\.scenePhase) private var scene
-    @State private var model = LocalModel.transcription
+    @State private var model = DemoTask.transcription
     @State private var status = ModelStatus.needsDownload
     @State private var text = ""
     @State private var output = ""
@@ -51,7 +61,7 @@ private struct ModelLab: View {
             ScrollView {
                 VStack(spacing: 22) {
                     Picker("Task", selection: $model) {
-                        ForEach([LocalModel.transcription, .speech, .chat], id: \.self) {
+                        ForEach(DemoTask.allCases, id: \.self) {
                             Text($0.title).tag($0)
                         }
                     }
@@ -102,7 +112,7 @@ private struct ModelLab: View {
                         if model != .chat && status == .ready {
                             Button("Verify and repair files", systemImage: "checkmark.shield") {
                                 run("Verifying files…") {
-                                    try await client.prepare(model)
+                                    try await client.prepare(model.model)
                                     notice = "Model files verified."
                                 }
                             }
@@ -210,7 +220,7 @@ private struct ModelLab: View {
             }
         } else if status == .needsDownload {
             Button {
-                run("Downloading and verifying…") { try await client.prepare(model) }
+                run("Downloading and verifying…") { try await client.prepare(model.model) }
             } label: {
                 Label("Download · \(model == .speech ? "342" : "149") MB", systemImage: "arrow.down.circle")
                     .frame(maxWidth: .infinity)
@@ -235,7 +245,7 @@ private struct ModelLab: View {
         }
     }
 
-    private func refresh() { status = client.status(model) }
+    private func refresh() { status = client.status(model.model) }
 
     private func run(_ label: String, action: @escaping @MainActor () async throws -> Void) {
         editing = false

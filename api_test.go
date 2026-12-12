@@ -125,3 +125,129 @@ func TestTranscriptionRemovesTempFile(t *testing.T) {
 		t.Fatal("temporary file left behind")
 	}
 }
+
+func TestDetailedTranscription(t *testing.T) {
+	start, middle, end, probability := 2.0, 2.5, 3.0, 0.9
+	a := testAPI(t, func(q request) (reply, error) {
+		if !q.Detailed || q.Stream {
+			t.Fatal("expected buffered alignment request")
+		}
+		return reply{Transcription: &alignedTranscription{
+			Text: "Apple, apple. Banana.", Duration: 4,
+			Segments: []timedSegment{
+				{Text: "Apple, apple.", Start: &start, End: &end, Words: []timedWord{
+					{Text: "Apple,", Start: &start, End: &middle, Probability: &probability},
+					{Text: "apple.", Start: &middle, End: &end},
+				}},
+				{Text: "Banana."},
+			},
+		}}, nil
+	})
+	send := func(stream string) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		form.WriteField("model", "whisper-1")
+		form.WriteField("response_format", "verbose_json")
+		form.WriteField("stream", stream)
+		file, _ := form.CreateFormFile("file", "example.wav")
+		file.Write([]byte("audio"))
+		form.Close()
+		r := httptest.NewRequest("POST", "http://localhost/v1/audio/transcriptions", &body)
+		r.Header.Set("Content-Type", form.FormDataContentType())
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, r)
+		return w
+	}
+	if w := send("true"); w.Code != 400 || len(a.pool.slots) != 0 {
+		t.Fatalf("detailed streaming must be rejected before loading a worker: %d %s", w.Code, w.Body)
+	}
+	w := send("false")
+	var result struct {
+		alignedTranscription
+		Words []timedWord `json:"words"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Duration != 4 ||
+		len(result.Segments) != 2 || len(result.Words) != 2 || result.Words[0].Text != "Apple," ||
+		result.Words[1].Text != "apple." || !strings.Contains(w.Body.String(), `"start":null,"end":null,"words":null`) ||
+		result.Words[0].Probability == nil || *result.Words[0].Probability != probability {
+		t.Fatalf("unexpected alignment: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestDetailedSpeech(t *testing.T) {
+	start, end := 0.0, 0.5
+	a := testAPI(t, func(q request) (reply, error) {
+		if !q.Detailed || q.Stream {
+			t.Fatal("expected buffered alignment request")
+		}
+		return reply{Audio: make([]byte, 48000), SpeechWords: []timedWord{
+			{Text: "Well", Start: &start, End: &end}, {Text: "well"},
+		}}, nil
+	})
+	w := post(a, "audio/speech", `{"model":"kokoro","input":"Well, well","response_format":"verbose_json","stream_format":"sse"}`)
+	if w.Code != 400 || len(a.pool.slots) != 0 {
+		t.Fatalf("detailed streaming must be rejected before loading a worker: %d %s", w.Code, w.Body)
+	}
+	w = post(a, "audio/speech", `{"model":"kokoro","input":"Well, well","response_format":"verbose_json"}`)
+	var result struct {
+		Audio    []byte
+		Duration float64
+		Words    []timedWord
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Duration != 1 ||
+		len(result.Words) != 2 || result.Words[0].Start == nil || *result.Words[0].Start != 0 || result.Words[1].Start != nil ||
+		len(result.Audio) != 48044 || string(result.Audio[:4]) != "RIFF" || binary.LittleEndian.Uint32(result.Audio[24:]) != 24000 {
+		t.Fatal("invalid detailed speech result")
+	}
+}
+
+func TestPhonemeEvidence(t *testing.T) {
+	var path string
+	a := testAPI(t, func(q request) (reply, error) {
+		path = q.File
+		if audio, err := os.ReadFile(path); err != nil || string(audio) != "clip" || q.Stream {
+			t.Fatal("bad HuPER upload")
+		}
+		return reply{Evidence: &phonemeEvidence{
+			Rows: [][]float32{{-2.5, -0.1}}, Tokens: map[string]int{"SH": 1}, BlankTokens: []int{0},
+		}}, nil
+	})
+	send := func(model, stream, filename string) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		form.WriteField("model", model)
+		form.WriteField("stream", stream)
+		file, _ := form.CreateFormFile("file", filename)
+		file.Write([]byte("clip"))
+		form.Close()
+		r := httptest.NewRequest(http.MethodPost, "http://localhost/v1/audio/phonemes", &body)
+		r.Header.Set("Content-Type", form.FormDataContentType())
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, r)
+		return w
+	}
+	if w := send("whisper-1", "", "clip.wav"); w.Code != 404 {
+		t.Fatalf("wrong model: %d %s", w.Code, w.Body)
+	}
+	if w := send("huper", "true", "clip.wav"); w.Code != 400 {
+		t.Fatalf("unsupported stream: %d %s", w.Code, w.Body)
+	}
+	if w := send("huper", "", "clip.txt"); w.Code != 400 {
+		t.Fatalf("bad extension: %d %s", w.Code, w.Body)
+	}
+	if len(a.pool.slots) != 0 {
+		t.Fatal("invalid requests loaded a worker")
+	}
+	for range 2 {
+		w := send("huper", "", "clip.wav")
+		if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"rows":[[-2.5,-0.1]],"tokens":{"SH":1},"blank_tokens":[0]}` {
+			t.Fatalf("bad evidence: %d %s", w.Code, w.Body)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("temporary file left behind")
+		}
+	}
+	if a.pool.slots["huper"].loads != 1 {
+		t.Fatal("HuPER worker was not reused")
+	}
+}

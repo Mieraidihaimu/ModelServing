@@ -12,7 +12,7 @@ package: | worker
 	cd .build/Build/Products/Release && \
 		cp InferenceWorker ../../../bin/ && \
 		for item in PackageFrameworks *.bundle; do ditto "$$item" "../../../bin/$$item"; done
-	go build -o .build/bin/modelserving .
+	MACOSX_DEPLOYMENT_TARGET=15.0 CGO_CPPFLAGS="$${CGO_CPPFLAGS:-} -mmacosx-version-min=15.0" go build -o .build/bin/modelserving .
 
 run: build
 	.build/bin/modelserving

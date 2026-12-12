@@ -17,6 +17,63 @@ public struct ModelServingClient: Sendable {
         public var errorDescription: String? { message }
     }
 
+    public struct PhonemeEvidence: Decodable, Sendable {
+        /// HuPER log probabilities in frame order. Scores are indexed by token ID.
+        public let rows: [[Float]]
+        public let tokens: [String: Int]
+        public let blankTokens: Set<Int>
+
+        enum CodingKeys: String, CodingKey {
+            case rows, tokens
+            case blankTokens = "blank_tokens"
+        }
+
+        init(rows: [[Float]], tokens: [String: Int], blankTokens: Set<Int>) {
+            self.rows = rows
+            self.tokens = tokens
+            self.blankTokens = blankTokens
+        }
+    }
+
+    static let audioExtensions = ["wav", "m4a", "mp3", "mp4", "aac", "flac", "aiff", "caf"]
+
+    /// Recognizes phonemes from mono Float32 samples at the recording's original sample rate.
+    public func phonemes(samples: [Float], sampleRate: Double) async throws -> PhonemeEvidence {
+        let audio = try Self.phonemeWave(samples, sampleRate: sampleRate)
+        return try await phonemes(audio)
+    }
+
+    static func phonemeWave(_ samples: [Float], sampleRate: Double) throws -> Data {
+        guard let rate = UInt32(exactly: sampleRate), (1...192_000).contains(rate),
+              !samples.isEmpty, samples.count <= Int(rate) * 30, samples.allSatisfy(\.isFinite) else {
+            throw ServerError(status: 400, message: "Provide up to 30 seconds of finite mono samples at a whole sample rate up to 192 kHz.")
+        }
+        let size = UInt32(samples.count * MemoryLayout<Float>.size)
+        var wave = Data(capacity: 58 + Int(size))
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { wave.append(contentsOf: $0) }
+        }
+        wave.append(contentsOf: "RIFF".utf8)
+        append(size + 50)
+        wave.append(contentsOf: "WAVEfmt ".utf8)
+        append(UInt32(18))
+        append(UInt16(3)) // IEEE Float32, mono
+        append(UInt16(1))
+        append(rate)
+        append(rate * 4)
+        append(UInt16(4))
+        append(UInt16(32))
+        append(UInt16(0)) // No extension data
+        wave.append(contentsOf: "fact".utf8)
+        append(UInt32(4))
+        append(UInt32(samples.count))
+        wave.append(contentsOf: "data".utf8)
+        append(size)
+        // Apple targets use little-endian Float32.
+        samples.withUnsafeBytes { wave.append(contentsOf: $0) }
+        return wave
+    }
+
     #if os(iOS)
     let store: ModelStore
 
@@ -142,7 +199,8 @@ public struct ModelServingClient: Sendable {
         }
     }
 
-    private func speechRequest(_ text: String, _ voice: String, _ speed: Double, stream: Bool) throws -> URLRequest {
+    private func speechRequest(_ text: String, _ voice: String, _ speed: Double, stream: Bool,
+                               detailed: Bool = false) throws -> URLRequest {
         struct Input: Encodable {
             let model = "kokoro"
             let response_format: String
@@ -151,7 +209,7 @@ public struct ModelServingClient: Sendable {
             let speed: Double
         }
         let body = try JSONEncoder().encode(Input(
-            response_format: stream ? "pcm" : "wav", stream_format: stream ? "sse" : nil,
+            response_format: stream ? "pcm" : detailed ? "verbose_json" : "wav", stream_format: stream ? "sse" : nil,
             input: text, voice: voice, speed: speed
         ))
         return request("audio/speech", body: body)
@@ -160,6 +218,12 @@ public struct ModelServingClient: Sendable {
     /// Returns a mono 24 kHz WAV including the RIFF header.
     public func speech(_ text: String, voice: String = "af_heart", speed: Double = 1) async throws -> Data {
         try await post(speechRequest(text, voice, speed, stream: false))
+    }
+
+    /// Synthesizes a WAV and Kokoro's word timings in one buffered call.
+    public func speechDetailed(_ text: String, voice: String = "af_heart", speed: Double = 1) async throws -> DetailedSpeech {
+        let response = try await post(speechRequest(text, voice, speed, stream: false, detailed: true))
+        return try JSONDecoder().decode(DetailedSpeech.self, from: response)
     }
 
     /// Delivers headerless 24 kHz mono signed 16-bit little-endian PCM.
@@ -176,8 +240,9 @@ public struct ModelServingClient: Sendable {
         }
     }
 
-    private func transcriptionRequest(_ audio: Data, _ fileExtension: String, _ language: String?, stream: Bool) throws -> URLRequest {
-        guard ["wav", "m4a", "mp3", "mp4", "aac", "flac", "aiff", "caf"].contains(fileExtension.lowercased()),
+    private func audioRequest(_ audio: Data, fileExtension: String, endpoint: String, model: String,
+                              language: String? = nil, stream: Bool = false, detailed: Bool = false) throws -> URLRequest {
+        guard Self.audioExtensions.contains(fileExtension.lowercased()),
               language?.rangeOfCharacter(from: .newlines) == nil else {
             throw ServerError(status: 400, message: "Invalid extension or language.")
         }
@@ -186,19 +251,40 @@ public struct ModelServingClient: Sendable {
         func field(_ name: String, _ value: String) {
             body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
         }
-        field("model", "whisper-1")
+        field("model", model)
         if stream { field("stream", "true") }
+        if detailed { field("response_format", "verbose_json") }
         if let language { field("language", language) }
         body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.\(fileExtension)\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8))
         body.append(audio)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
-        return request("audio/transcriptions", body: body, type: "multipart/form-data; boundary=\(boundary)")
+        return request(endpoint, body: body, type: "multipart/form-data; boundary=\(boundary)")
+    }
+
+    /// Recognizes phonemes from an encoded recording up to 30 seconds and 25 MiB.
+    public func phonemes(_ audio: Data, fileExtension: String = "wav") async throws -> PhonemeEvidence {
+        guard !audio.isEmpty, audio.count <= 25 << 20 else {
+            throw ServerError(status: 400, message: "Choose a supported recording up to 25 MiB.")
+        }
+        let request = try audioRequest(audio, fileExtension: fileExtension, endpoint: "audio/phonemes", model: "huper")
+        let response = try await post(request)
+        return try JSONDecoder().decode(PhonemeEvidence.self, from: response)
     }
 
     public func transcribe(_ audio: Data, fileExtension: String = "wav", language: String? = nil) async throws -> String {
         struct Output: Decodable { let text: String }
-        let response = try await post(transcriptionRequest(audio, fileExtension, language, stream: false))
+        let request = try audioRequest(audio, fileExtension: fileExtension, endpoint: "audio/transcriptions",
+                                       model: "whisper-1", language: language)
+        let response = try await post(request)
         return try JSONDecoder().decode(Output.self, from: response).text
+    }
+
+    /// Transcribes with segment and word times measured from the beginning of the recording.
+    public func transcribeDetailed(_ audio: Data, fileExtension: String = "wav", language: String? = nil) async throws -> DetailedTranscription {
+        let request = try audioRequest(audio, fileExtension: fileExtension, endpoint: "audio/transcriptions",
+                                       model: "whisper-1", language: language, detailed: true)
+        let response = try await post(request)
+        return try JSONDecoder().decode(DetailedTranscription.self, from: response)
     }
 
     /// Uploads the file once, then delivers committed transcript segments.
@@ -206,7 +292,8 @@ public struct ModelServingClient: Sendable {
         _ audio: Data, fileExtension: String = "wav", language: String? = nil, isolation: isolated (any Actor)? = #isolation,
         onDelta: (String) async throws -> Void
     ) async throws {
-        let request = try transcriptionRequest(audio, fileExtension, language, stream: true)
+        let request = try audioRequest(audio, fileExtension: fileExtension, endpoint: "audio/transcriptions",
+                                       model: "whisper-1", language: language, stream: true)
         try await events(request, done: "transcript.text.done", isolation: isolation) { event in
             guard event.type == "transcript.text.delta", let text = event.delta else {
                 throw URLError(.cannotParseResponse)

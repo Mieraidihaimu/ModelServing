@@ -13,13 +13,33 @@ import (
 	"time"
 )
 
-var ids = []string{"whisper-1", "kokoro", "apple-foundation"}
+var ids = []string{"whisper-1", "kokoro", "apple-foundation", "huper"}
 
 func resource(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
 	}
 	return fallback
+}
+
+func kokoroDirectory(development string) string {
+	if path := os.Getenv("KOKORO_DIR"); path != "" {
+		return path
+	}
+	support, err := os.UserConfigDir()
+	if err != nil {
+		return development
+	}
+	installed := filepath.Join(support, "ModelServing", "kokoro")
+	for _, path := range []string{installed, development} {
+		weights, weightsErr := os.Stat(filepath.Join(path, "kokoro-v1_0.safetensors"))
+		voices, voicesErr := os.Stat(filepath.Join(path, "voices.npz"))
+		if weightsErr == nil && voicesErr == nil && weights.Mode().IsRegular() && voices.Mode().IsRegular() &&
+			weights.Size() > 1024 && voices.Size() > 1024 {
+			return path
+		}
+	}
+	return installed
 }
 
 func main() {
@@ -32,7 +52,7 @@ func main() {
 	siblings := filepath.Clean(filepath.Join(dir, "../../.."))
 	port := flag.Int("port", 11435, "IPv4 loopback port")
 	idle := flag.Duration("idle", 10*time.Minute, "time to retain an unused worker")
-	limit := flag.Int("resident", 3, "maximum simultaneous model workers (1-3)")
+	limit := flag.Int("resident", 3, fmt.Sprintf("maximum simultaneous model workers (1-%d)", len(ids)))
 	timeout := flag.Duration("timeout", 5*time.Minute, "maximum queue plus inference time")
 	flag.Parse()
 	if *port < 1 || *port > 65535 || *idle <= 0 || *limit < 1 || *limit > len(ids) || *timeout <= 0 {
@@ -43,8 +63,9 @@ func main() {
 		log.Fatal("Missing InferenceWorker. Run make build.")
 	}
 	assets := map[string]string{
-		"kokoro":    resource("KOKORO_DIR", filepath.Join(siblings, "PageHum/Resources")),
+		"kokoro":    kokoroDirectory(filepath.Join(siblings, "PageHum/Resources")),
 		"whisper-1": resource("WHISPER_DIR", filepath.Join(siblings, "audio-capture/build/Audio Capture.app/Contents/Resources/WhisperKit/models")),
+		"huper":     resource("HUPER_DIR", filepath.Join(siblings, "VocalCoach/Sources/Articulate/Models/HuPER")),
 	}
 	p := newPool(*limit, startWorker(binary, assets))
 	if !monitor(p) {

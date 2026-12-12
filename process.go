@@ -16,6 +16,7 @@ type message struct {
 
 type request struct {
 	Stream      bool      `json:"stream,omitempty"`
+	Detailed    bool      `json:"detailed,omitempty"`
 	Input       string    `json:"input,omitempty"`
 	Voice       string    `json:"voice,omitempty"`
 	Speed       *float64  `json:"speed,omitempty"`
@@ -35,14 +36,43 @@ type chunk struct {
 
 type emitChunk func(chunk) error
 
+type phonemeEvidence struct {
+	Rows        [][]float32    `json:"rows"`
+	Tokens      map[string]int `json:"tokens"`
+	BlankTokens []int          `json:"blank_tokens"`
+}
+
+type timedWord struct {
+	Text        string   `json:"text"`
+	Start       *float64 `json:"start"`
+	End         *float64 `json:"end"`
+	Probability *float64 `json:"probability,omitempty"`
+}
+
+type timedSegment struct {
+	Text  string      `json:"text"`
+	Start *float64    `json:"start"`
+	End   *float64    `json:"end"`
+	Words []timedWord `json:"words"`
+}
+
+type alignedTranscription struct {
+	Text     string         `json:"text"`
+	Duration float64        `json:"duration"`
+	Segments []timedSegment `json:"segments"`
+}
+
 type reply struct {
-	Ready  bool
-	Chunk  *chunk
-	Done   bool
-	Text   string
-	Audio  []byte
-	Error  string
-	Status int
+	Ready         bool
+	Chunk         *chunk
+	Done          bool
+	Text          string
+	Audio         []byte
+	Evidence      *phonemeEvidence
+	Transcription *alignedTranscription
+	SpeechWords   []timedWord
+	Error         string
+	Status        int
 }
 
 type process struct {

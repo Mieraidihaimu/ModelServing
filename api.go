@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -93,7 +94,7 @@ func (a *api) route(w http.ResponseWriter, r *http.Request) error {
 			writeJSON(w, 200, map[string]any{"object": "list", "data": list})
 		}
 		return nil
-	case "/v1/chat/completions", "/v1/audio/speech", "/v1/audio/transcriptions":
+	case "/v1/chat/completions", "/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/phonemes":
 		if r.Method != http.MethodPost {
 			return problem(405, "Use POST.")
 		}
@@ -108,8 +109,8 @@ func (a *api) route(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), a.timeout)
 	defer cancel()
-	if r.URL.Path == "/v1/audio/transcriptions" {
-		return a.transcribe(ctx, w, r)
+	if r.URL.Path == "/v1/audio/transcriptions" || r.URL.Path == "/v1/audio/phonemes" {
+		return a.recognizeAudio(ctx, w, r)
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 128<<10)
 	data, err := io.ReadAll(r.Body)
@@ -191,12 +192,12 @@ func (a *api) speech(ctx context.Context, w http.ResponseWriter, data []byte) er
 	if q.Speed != nil && (*q.Speed < 0.5 || *q.Speed > 2) {
 		return problem(400, "Expected speed in [0.5, 2].")
 	}
-	if q.Format != "" && q.Format != "wav" && q.Format != "pcm" {
-		return problem(400, "Choose wav or pcm.")
+	if q.Format != "" && q.Format != "wav" && q.Format != "pcm" && q.Format != "verbose_json" {
+		return problem(400, "Choose wav, pcm or verbose_json.")
 	}
-	req := request{Input: strings.TrimSpace(q.Input), Voice: q.Voice, Speed: q.Speed}
+	req := request{Input: strings.TrimSpace(q.Input), Voice: q.Voice, Speed: q.Speed, Detailed: q.Format == "verbose_json"}
 	if q.Stream || q.StreamFormat != "" {
-		if q.Format == "wav" || (q.StreamFormat != "" && q.StreamFormat != "audio" && q.StreamFormat != "sse") {
+		if q.Format == "wav" || req.Detailed || (q.StreamFormat != "" && q.StreamFormat != "audio" && q.StreamFormat != "sse") {
 			return problem(400, "Streaming requires pcm and stream_format audio or sse.")
 		}
 		return a.streamSpeech(ctx, w, req, q.StreamFormat == "sse")
@@ -205,29 +206,47 @@ func (a *api) speech(ctx context.Context, w http.ResponseWriter, data []byte) er
 	if err != nil {
 		return err
 	}
+	if req.Detailed {
+		if out.SpeechWords == nil || len(out.Audio) == 0 || len(out.Audio)%2 != 0 {
+			return problem(502, "Kokoro returned no detailed speech result.")
+		}
+		var wav bytes.Buffer
+		wav.Grow(44 + len(out.Audio))
+		writeWAVHeader(&wav, uint32(len(out.Audio)))
+		wav.Write(out.Audio)
+		writeJSON(w, 200, struct {
+			Audio    []byte      `json:"audio"`
+			Duration float64     `json:"duration"`
+			Words    []timedWord `json:"words"`
+		}{wav.Bytes(), float64(len(out.Audio)/2) / 24000, out.SpeechWords})
+		return nil
+	}
 	if q.Format == "pcm" {
 		w.Header().Set("Content-Type", "application/octet-stream")
 	} else {
 		w.Header().Set("Content-Type", "audio/wav")
-		// RIFF PCM, signed little-endian mono at 24 kHz.
-		size := uint32(len(out.Audio))
-		binary.Write(w, binary.LittleEndian, struct {
-			RIFF                 [4]byte
-			Size                 uint32
-			Format               [8]byte
-			Length               uint32
-			Codec, Channels      uint16
-			Rate, BytesPerSecond uint32
-			Align, Bits          uint16
-			Data                 [4]byte
-			Bytes                uint32
-		}{[4]byte([]byte("RIFF")), 36 + size, [8]byte([]byte("WAVEfmt ")), 16, 1, 1, 24000, 48000, 2, 16, [4]byte([]byte("data")), size})
+		writeWAVHeader(w, uint32(len(out.Audio)))
 	}
 	w.Write(out.Audio)
 	return nil
 }
 
-func (a *api) transcribe(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
+func writeWAVHeader(w io.Writer, size uint32) {
+	// RIFF PCM, signed little-endian mono at 24 kHz.
+	binary.Write(w, binary.LittleEndian, struct {
+		RIFF                 [4]byte
+		Size                 uint32
+		Format               [8]byte
+		Length               uint32
+		Codec, Channels      uint16
+		Rate, BytesPerSecond uint32
+		Align, Bits          uint16
+		Data                 [4]byte
+		Bytes                uint32
+	}{[4]byte([]byte("RIFF")), 36 + size, [8]byte([]byte("WAVEfmt ")), 16, 1, 1, 24000, 48000, 2, 16, [4]byte([]byte("data")), size})
+}
+
+func (a *api) recognizeAudio(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 26<<20)
 	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if media != "multipart/form-data" {
@@ -241,16 +260,24 @@ func (a *api) transcribe(ctx context.Context, w http.ResponseWriter, r *http.Req
 		return problem(400, "Malformed multipart request.")
 	}
 	defer r.MultipartForm.RemoveAll()
-	if r.PostForm.Get("model") != "whisper-1" {
-		return problem(404, "Expected model whisper-1.")
+	model := "whisper-1"
+	phonemes := r.URL.Path == "/v1/audio/phonemes"
+	if phonemes {
+		model = "huper"
+	}
+	if r.PostForm.Get("model") != model {
+		return problem(404, "Expected model "+model+".")
 	}
 	format := r.PostForm.Get("response_format")
 	stream := r.PostForm.Get("stream")
-	if stream != "" && stream != "false" && stream != "true" || stream == "true" && format == "text" {
-		return problem(400, "Use stream=true or false. Streaming requires JSON events.")
+	if stream != "" && stream != "false" && stream != "true" || stream == "true" && (format == "text" || format == "verbose_json") {
+		return problem(400, "Use stream=true or false. Streaming requires response_format=json or the default.")
 	}
-	if format != "" && format != "json" && format != "text" {
-		return problem(400, "Choose json or text.")
+	if format != "" && format != "json" && format != "text" && format != "verbose_json" {
+		return problem(400, "Choose json, text or verbose_json.")
+	}
+	if phonemes && (stream == "true" || format == "text" || format == "verbose_json") {
+		return problem(400, "HuPER returns a single JSON response.")
 	}
 	files := r.MultipartForm.File["file"]
 	if len(files) != 1 || files[0].Size == 0 {
@@ -281,15 +308,32 @@ func (a *api) transcribe(ctx context.Context, w http.ResponseWriter, r *http.Req
 	if closeErr != nil {
 		return closeErr
 	}
-	req := request{File: file.Name(), Language: r.PostForm.Get("language")}
+	req := request{File: file.Name(), Language: r.PostForm.Get("language"), Detailed: format == "verbose_json"}
 	if stream == "true" {
 		return a.streamTranscription(ctx, w, req)
 	}
-	out, err := a.pool.run(ctx, "whisper-1", req)
+	out, err := a.pool.run(ctx, model, req)
 	if err != nil {
 		return err
 	}
-	if format == "text" {
+	if phonemes {
+		if out.Evidence == nil {
+			return problem(502, "HuPER returned no phoneme evidence.")
+		}
+		writeJSON(w, 200, out.Evidence)
+	} else if req.Detailed {
+		if out.Transcription == nil || out.Transcription.Segments == nil {
+			return problem(502, "Whisper returned no detailed transcription.")
+		}
+		words := []timedWord{}
+		for _, segment := range out.Transcription.Segments {
+			words = append(words, segment.Words...)
+		}
+		writeJSON(w, 200, struct {
+			*alignedTranscription
+			Words []timedWord `json:"words"`
+		}{out.Transcription, words})
+	} else if format == "text" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		io.WriteString(w, out.Text)
 	} else {

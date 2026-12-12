@@ -2,11 +2,13 @@
 import Foundation
 import FoundationModels
 import InferenceEngine
+import ModelServingSpeech
 
 extension ModelServingClient {
     public func status(_ model: LocalModel) -> ModelStatus {
         switch model {
         case .chat:
+            guard #available(iOS 26, *) else { return .unavailable("Apple Intelligence chat requires iOS 26.") }
             switch SystemLanguageModel.default.availability {
             case .available: return .ready
             case .unavailable(.deviceNotEligible): return .unavailable("This device doesn’t support Apple Intelligence.")
@@ -20,7 +22,7 @@ extension ModelServingClient {
             #else
             break
             #endif
-        case .transcription: break
+        case .transcription, .phonemes: break
         }
         do { return try store.installed(model) ? .ready : .needsDownload }
         catch { return .unavailable(error.localizedDescription) }
@@ -29,6 +31,10 @@ extension ModelServingClient {
     /// Call after the user approves the download. Inference never initiates installation.
     public func prepare(_ model: LocalModel) async throws {
         if case .unavailable(let reason) = status(model) { throw ServerError(status: 503, message: reason) }
+        if model == .speech {
+            try await prepareSpeech()
+            return
+        }
         guard model != .chat else { return }
         try await store.install(model) { url in
             let (temp, response) = try await URLSession.shared.download(from: url)
@@ -40,10 +46,44 @@ extension ModelServingClient {
         }
     }
 
+    public struct SpeechInstallProgress: Sendable {
+        public let completedBytes: Int64
+        public let totalBytes: Int64
+    }
+
+    /// Total size of the pinned weights and voice archive for a clean install.
+    public static var speechDownloadSize: Int64 { ModelStore.speechDownloadSize }
+
+    /// With a source directory, install from its verified files and perform no downloads.
+    /// Progress includes files reused from a previous installation attempt.
+    @concurrent
+    public func prepareSpeech(migratingFrom source: URL? = nil,
+                              onProgress: @escaping @Sendable (SpeechInstallProgress) -> Void = { _ in }) async throws {
+        try await store.install(.speech, migratingFrom: source, progress: {
+            onProgress(.init(completedBytes: $0, totalBytes: Self.speechDownloadSize))
+        }) { url, progress in
+            try await SpeechDownload(progress: progress).download(from: url)
+        }
+    }
+
+    /// Sorted Kokoro voice IDs in the installed model, suitable for restoring a saved selection.
+    public func speechVoices() throws -> [String] {
+        guard try store.installed(.speech) else {
+            throw ServerError(status: 503, message: "Install Kokoro with prepareSpeech first.")
+        }
+        return try KokoroSpeechEngine.voiceIDs(in: store.directory(.speech))
+    }
+
     /// Release the cached model on memory warnings or when leaving the foreground.
     public func unload() async {
         await LocalRuntime.shared.unload()
     }
+
+    /// Call synchronously when the app begins resigning active to finish in-flight GPU work.
+    @MainActor public static func suspendSpeechAndDrain() { KokoroSpeechEngine.suspendAndDrain() }
+
+    /// Call when the app becomes active to allow synthesis again.
+    @MainActor public static func resumeSpeech() { KokoroSpeechEngine.resume() }
 
     private func run(_ model: LocalModel, _ request: Request, emit: Emit? = nil) async throws -> Reply {
         try Task.checkCancellation()
@@ -52,7 +92,7 @@ extension ModelServingClient {
         case .needsDownload: throw ServerError(status: 503, message: "Download \(model.rawValue) with prepare first.")
         case .ready: break
         }
-        return try await LocalRuntime.shared.run(request, directory: store.directory(model),
+        return try await LocalRuntime.shared.run(request, model: model.rawValue, directory: store.directory(model),
                                                  verify: { try store.verify(model) }, emit: emit)
     }
 
@@ -127,21 +167,17 @@ extension ModelServingClient {
     }
 
     static func wav(_ pcm: Data) -> Data {
-        var data = Data("RIFF".utf8)
-        func append(_ value: UInt32) {
-            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
-        }
-        append(UInt32(pcm.count + 36))
-        data.append(Data("WAVEfmt ".utf8))
-        append(16)
-        append(0x00010001) // PCM, one channel
-        append(24000)
-        append(48000)
-        append(0x00100002) // block alignment 2, 16 bits per sample
-        data.append(Data("data".utf8))
-        append(UInt32(pcm.count))
-        data.append(pcm)
-        return data
+        KokoroSpeechEngine.wav(pcm)
+    }
+
+    /// Synthesizes a WAV and Kokoro's word timings in one buffered call.
+    public func speechDetailed(_ text: String, voice: String = "af_heart", speed: Double = 1) async throws -> DetailedSpeech {
+        var request = try utterance(text, voice, speed)
+        request.detailed = true
+        let reply = try await run(.speech, request)
+        guard let audio = reply.audio, let words = reply.speechWords else { throw URLError(.cannotDecodeContentData) }
+        return DetailedSpeech(audio: Self.wav(audio), duration: Double(audio.count / 2) / 24_000,
+                              words: words.map { .init(text: $0.text, start: $0.start, end: $0.end) })
     }
 
     public func streamSpeech(
@@ -154,7 +190,7 @@ extension ModelServingClient {
     }
 
     private func recording(_ audio: Data, _ ext: String, _ language: String?) throws -> (Request, URL) {
-        guard ["wav", "m4a", "mp3", "mp4", "aac", "flac", "aiff", "caf"].contains(ext.lowercased()),
+        guard Self.audioExtensions.contains(ext.lowercased()),
               !audio.isEmpty, audio.count <= 25 << 20 else {
             throw ServerError(status: 400, message: "Choose a supported recording up to 25 MiB.")
         }
@@ -166,10 +202,35 @@ extension ModelServingClient {
         return (request, file)
     }
 
+    /// Recognizes phonemes from an encoded recording up to 30 seconds and 25 MiB.
+    public func phonemes(_ audio: Data, fileExtension: String = "wav") async throws -> PhonemeEvidence {
+        let (request, file) = try recording(audio, fileExtension, nil)
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let evidence = try await run(.phonemes, request).evidence else { throw URLError(.cannotDecodeContentData) }
+        return PhonemeEvidence(rows: evidence.rows, tokens: evidence.tokens, blankTokens: evidence.blankTokens)
+    }
+
     public func transcribe(_ audio: Data, fileExtension: String = "wav", language: String? = nil) async throws -> String {
         let (request, file) = try recording(audio, fileExtension, language)
         defer { try? FileManager.default.removeItem(at: file) }
         return try await run(.transcription, request).text ?? ""
+    }
+
+    /// Transcribes with segment and word times measured from the beginning of the recording.
+    public func transcribeDetailed(_ audio: Data, fileExtension: String = "wav", language: String? = nil) async throws -> DetailedTranscription {
+        let (recording, file) = try recording(audio, fileExtension, language)
+        defer { try? FileManager.default.removeItem(at: file) }
+        var request = recording
+        request.detailed = true
+        guard let result = try await run(.transcription, request).transcription else { throw URLError(.cannotDecodeContentData) }
+        func word(_ item: AlignedTranscription.Word) -> DetailedTranscription.Word {
+            .init(text: item.text, start: item.start, end: item.end, probability: item.probability)
+        }
+        let segments: [DetailedTranscription.Segment] = result.segments.map {
+            .init(text: $0.text, start: $0.start, end: $0.end, words: $0.words?.map(word))
+        }
+        return DetailedTranscription(text: result.text, duration: result.duration,
+                                     segments: segments, words: segments.flatMap { $0.words ?? [] })
     }
 
     public func streamTranscription(

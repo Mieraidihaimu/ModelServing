@@ -1,10 +1,7 @@
 import AVFoundation
 import Foundation
 import FoundationModels
-import KokoroSwift
-import Metal
-import MLX
-import MLXUtilsLibrary
+import ModelServingSpeech
 import WhisperKit
 #if os(iOS)
 import UIKit
@@ -35,6 +32,7 @@ package struct Request: Decodable, Sendable {
     package var temperature: Double?
     package var max_tokens: Int?
     package var stream: Bool?
+    package var detailed: Bool?
     package init() {}
 }
 
@@ -49,16 +47,23 @@ package struct Reply: Encodable, Sendable {
     package var done: Bool?
     package var text: String?
     package var audio: Data?
+    package var evidence: HuPEREvidence?
+    package var transcription: AlignedTranscription?
+    package var speechWords: [KokoroSpeechEngine.Word]?
     package var error: String?
     package var status: Int?
 
     package init(ready: Bool? = nil, chunk: Chunk? = nil, done: Bool? = nil, text: String? = nil,
-                 audio: Data? = nil, error: String? = nil, status: Int? = nil) {
+                 audio: Data? = nil, evidence: HuPEREvidence? = nil, transcription: AlignedTranscription? = nil,
+                 speechWords: [KokoroSpeechEngine.Word]? = nil, error: String? = nil, status: Int? = nil) {
         self.ready = ready
         self.chunk = chunk
         self.done = done
         self.text = text
         self.audio = audio
+        self.evidence = evidence
+        self.transcription = transcription
+        self.speechWords = speechWords
         self.error = error
         self.status = status
     }
@@ -73,78 +78,41 @@ package struct Failure: LocalizedError {
 package typealias Emit = @Sendable (Chunk) -> Void
 package typealias Infer = (Request, Emit?) async throws -> Reply
 
-// MLX can block on its own dispatch work. Keep both initialization and
-// generation on the same serial queue, off Swift's cooperative executor.
-private let speechQueue = DispatchQueue(label: "local.modelserving.mlx")
-package func onSpeechQueue<T>(_ work: @escaping () throws -> T) async throws -> T {
-    try await withCheckedThrowingContinuation { continuation in
-        speechQueue.async { continuation.resume(with: Result { try work() }) }
+package func loadEngine(_ model: String, directory: URL) async throws -> Infer {
+    switch model {
+    case "kokoro": return try await speech(directory: directory)
+    case "whisper-1": return try await whisper(directory: directory)
+    case "huper": return try await huper(directory: directory)
+    case "apple-foundation":
+        guard #available(macOS 26, iOS 26, *) else {
+            throw Failure("Apple Intelligence chat requires macOS 26 or iOS 26.")
+        }
+        return try chat()
+    default: throw Failure("Unknown model.")
     }
 }
 
-package func speech(directory: URL) throws -> Infer {
-    let weights = directory.appending(path: "kokoro-v1_0.safetensors")
-    let voices = directory.appending(path: "voices.npz")
-    for url in [weights, voices] {
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 1024 else {
-            throw Failure("Missing Kokoro weights or voices. Set KOKORO_DIR to the downloaded resources.")
-        }
+private func speech(directory: URL) async throws -> Infer {
+    let engine: KokoroSpeechEngine
+    do {
+        engine = try await KokoroSpeechEngine.load(directory: directory)
+    } catch let error as KokoroSpeechEngine.SynthesisError {
+        throw Failure(error.localizedDescription)
     }
-    guard MTLCreateSystemDefaultDevice() != nil else { throw Failure("Metal GPU unavailable.") }
-    GPU.set(cacheLimit: 128 * 1024 * 1024)
-    guard let styles = NpyzReader.read(fileFromPath: voices), !styles.isEmpty else {
-        throw Failure("Cannot read voices.npz.")
-    }
-    let engine = KokoroTTS(modelPath: weights)
     return { request, emit in
         guard let voice = request.voice, let input = request.input else {
             throw Failure("Unknown Kokoro voice or missing input.")
         }
-        // Keep each utterance below Kokoro's phoneme window.
-        var remaining = input[...]
-        var pcm = Data()
-        var first = true
-        while !remaining.isEmpty {
-            // Start playback after one short phrase. Keep the existing
-            // chunk boundaries for buffered synthesis.
-            var chunk = remaining.prefix(emit != nil && first ? 100 : 220)
-            first = false
-            if emit != nil, let end = chunk.indices.first(where: {
-                ".!?".contains(chunk[$0]) && remaining[remaining.index(after: $0)...].first?.isWhitespace == true
-            }) {
-                chunk = chunk[...end]
-            } else if chunk.endIndex != remaining.endIndex, let split = chunk.lastIndex(where: { $0.isWhitespace }), split > chunk.startIndex {
-                chunk = chunk[..<split]
-            }
-            remaining = remaining[chunk.endIndex...].drop(while: { $0.isWhitespace })
-            try await checkActive()
-            let phrase = String(chunk)
-            let data = try await onSpeechQueue {
-                guard let style = styles[voice + ".npy"] else {
-                    throw Failure("Unknown Kokoro voice.")
-                }
-                let (samples, _) = try engine.generateAudio(
-                    voice: style, language: voice.hasPrefix("a") ? .enUS : .enGB,
-                    text: phrase, speed: request.speed ?? 1
-                )
-                guard !samples.isEmpty, samples.allSatisfy({ $0.isFinite }) else {
-                    throw Failure("Kokoro returned invalid audio.")
-                }
-                let frames = samples.map { Int16(max(-1, min(1, $0)) * 32767).littleEndian }
-                return frames.withUnsafeBytes { Data($0) }
-            }
-            if let emit {
-                // Bound pipe frames and base64 event sizes.
-                let size = 24 * 1024
-                for start in stride(from: 0, to: data.count, by: size) {
-                    try Task.checkCancellation()
-                    emit(Chunk(bytes: data.subdata(in: start..<min(start + size, data.count))))
-                }
-            } else {
-                pcm.append(data)
-            }
+        let detailed = request.detailed == true
+        do {
+            let result = try await engine.render(input, voice: voice, speed: request.speed ?? 1,
+                                                 aligned: detailed, checkActive: checkActive, emit: emit.map { callback in
+                { @Sendable bytes in callback(Chunk(bytes: bytes)) }
+            })
+            return Reply(audio: emit == nil ? result.pcm : nil, speechWords: detailed ? result.words : nil)
+        } catch let error as KokoroSpeechEngine.SynthesisError {
+            throw Failure(error.localizedDescription)
         }
-        return Reply(audio: emit == nil ? pcm : nil)
     }
 }
 
@@ -162,12 +130,16 @@ package func whisper(directory: URL) async throws -> Infer {
     ))
     return { request, emit in
         guard let path = request.file, let audio = try? AVAudioFile(forReading: URL(filePath: path)),
-              audio.length > 0, Double(audio.length) / audio.processingFormat.sampleRate <= 1800 else {
+              audio.length > 0 else {
             throw Failure("Provide a readable audio file up to 30 minutes long.")
         }
+        let duration = Double(audio.length) / audio.fileFormat.sampleRate
+        guard duration <= 1800 else { throw Failure("Provide a readable audio file up to 30 minutes long.") }
+        let detailed = request.detailed == true
         let options = DecodingOptions(
             verbose: false, task: .transcribe, language: request.language,
-            detectLanguage: request.language == nil, skipSpecialTokens: true, withoutTimestamps: true
+            detectLanguage: request.language == nil, skipSpecialTokens: true,
+            withoutTimestamps: !detailed, wordTimestamps: detailed
         )
         // With sequential decoding, these are committed windows in file
         // order. Token progress can be revised on a decoder retry.
@@ -179,12 +151,17 @@ package func whisper(directory: URL) async throws -> Infer {
             }
         }
         defer { kit.segmentDiscoveryCallback = nil }
-        let segments = try await kit.transcribe(audioPath: path, decodeOptions: options)
-        return Reply(text: segments.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines))
+        let results = try await kit.transcribe(audioPath: path, decodeOptions: options)
+        let text = results.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if detailed {
+            return Reply(transcription: AlignedTranscription(text: text, duration: duration, results: results))
+        }
+        return Reply(text: text)
     }
 }
 
-package func chat() throws -> Infer {
+@available(macOS 26, iOS 26, *)
+private func chat() throws -> Infer {
     let model = SystemLanguageModel.default
     guard case .available = model.availability else {
         throw Failure("Apple Intelligence is unavailable. Check System Settings and on-device model availability.")

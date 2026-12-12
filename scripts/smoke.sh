@@ -32,7 +32,7 @@ api "$base/v1/audio/speech" --json '{"model":"kokoro","input":"One. Two.","strea
 for ((i=0;i<2;i++)); do
     api "$base/v1/audio/transcriptions" -F model=whisper-1 -F language=en -F "file=@$tmp/speech.wav" | grep -i fox
 done
-.build/client-smoke "$port"
+.build/client-smoke "$port" Tests/ModelServingTests/Fixtures/repeated-word.wav
 status="$(api "$base/health")"
 echo "$status"
 for model in apple-foundation kokoro whisper-1; do

@@ -7,12 +7,7 @@ enum Worker {
         let args = CommandLine.arguments
         guard args.count == 3 else { throw Failure("Expected model and resource path.") }
         let directory = URL(filePath: args[2])
-        switch args[1] {
-        case "kokoro": return try await onSpeechQueue { try speech(directory: directory) }
-        case "whisper-1": return try await whisper(directory: directory)
-        case "apple-foundation": return try chat()
-        default: throw Failure("Unknown model.")
-        }
+        return try await loadEngine(args[1], directory: directory)
     }
 
     static func main() async {
